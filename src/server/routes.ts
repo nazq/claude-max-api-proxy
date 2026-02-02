@@ -7,6 +7,7 @@
 
 import type { Request, Response } from "express";
 import { v4 as uuidv4 } from "uuid";
+import { createHash } from "crypto";
 import { SDKProvider } from "../sdk/provider.js";
 import { extractModel, extractTextContent } from "../adapter/openai-to-cli.js";
 import { createDoneChunk } from "../adapter/cli-to-openai.js";
@@ -53,6 +54,20 @@ function buildFullPrompt(messages: OpenAIChatMessage[]): string {
 }
 
 /**
+ * Derive a stable conversation ID from the messages array.
+ * Hashes the system message content — this is unique per agent/conversation
+ * and stays constant across requests in the same conversation.
+ * Falls back to hashing the first user message if no system message exists.
+ */
+function deriveConversationId(messages: OpenAIChatMessage[]): string {
+  const systemMsg = messages.find((m) => m.role === "system");
+  const seed = systemMsg
+    ? extractTextContent(systemMsg.content)
+    : extractTextContent(messages[0]?.content ?? "");
+  return createHash("sha256").update(seed).digest("hex").slice(0, 32);
+}
+
+/**
  * Handle POST /v1/chat/completions
  *
  * Main endpoint for chat requests, supports both streaming and non-streaming.
@@ -85,10 +100,17 @@ export async function handleChatCompletions(
 
     const model = extractModel(body.model);
 
-    // Session management: use OpenAI's `user` field as conversation ID
-    const conversationId = body.user || requestId;
+    // Session management: derive a stable conversation ID.
+    // Pi-ai doesn't send a `user` field, so we hash the system message
+    // (which is unique per agent and constant across the conversation).
+    // This ensures the same agent always resumes the same SDK session.
+    const conversationId = body.user || deriveConversationId(body.messages);
     const existingSession = sessionManager.get(conversationId);
     const sdkSessionId = existingSession?.claudeSessionId;
+
+    console.error(
+      `[Routes] model=${model} convId=${conversationId.slice(0, 12)}… resume=${sdkSessionId ? sdkSessionId.slice(0, 8) + "…" : "new"} msgs=${body.messages.length}`,
+    );
 
     // If we have an existing session, send only the latest user message.
     // The SDK's session resumption handles conversation history.
