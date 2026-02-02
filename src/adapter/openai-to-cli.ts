@@ -21,17 +21,16 @@ const MODEL_MAP: Record<string, ClaudeModel> = {
   "claude-code-cli/claude-opus-4": "opus",
   "claude-code-cli/claude-sonnet-4": "sonnet",
   "claude-code-cli/claude-haiku-4": "haiku",
-  // Aliases
-  "opus": "opus",
-  "sonnet": "sonnet",
-  "haiku": "haiku",
+  // Short aliases
+  opus: "opus",
+  sonnet: "sonnet",
+  haiku: "haiku",
 };
 
 /**
  * Extract Claude model alias from request model string
  */
 export function extractModel(model: string): ClaudeModel {
-  // Try direct lookup
   if (MODEL_MAP[model]) {
     return MODEL_MAP[model];
   }
@@ -47,29 +46,52 @@ export function extractModel(model: string): ClaudeModel {
 }
 
 /**
+ * Extract text from content that may be a string or an array of content parts.
+ * OpenAI Chat Completions API supports both formats:
+ *   - string: "Hello"
+ *   - array:  [{type: "text", text: "Hello"}, {type: "image_url", ...}]
+ */
+export function extractTextContent(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    return content
+      .filter(
+        (part: any) =>
+          part &&
+          typeof part === "object" &&
+          part.type === "text" &&
+          typeof part.text === "string",
+      )
+      .map((part: any) => part.text)
+      .join("\n");
+  }
+  return String(content ?? "");
+}
+
+/**
  * Convert OpenAI messages array to a single prompt string for Claude CLI
  *
  * Claude Code CLI in --print mode expects a single prompt, not a conversation.
  * We format the messages into a readable format that preserves context.
  */
-export function messagesToPrompt(messages: OpenAIChatRequest["messages"]): string {
+export function messagesToPrompt(
+  messages: OpenAIChatRequest["messages"],
+): string {
   const parts: string[] = [];
 
   for (const msg of messages) {
+    const text = extractTextContent(msg.content);
     switch (msg.role) {
       case "system":
-        // System messages become context instructions
-        parts.push(`<system>\n${msg.content}\n</system>\n`);
+        parts.push(`<system>\n${text}\n</system>\n`);
         break;
-
       case "user":
-        // User messages are the main prompt
-        parts.push(msg.content);
+        parts.push(text);
         break;
-
       case "assistant":
-        // Previous assistant responses for context
-        parts.push(`<previous_response>\n${msg.content}\n</previous_response>\n`);
+        parts.push(`<previous_response>\n${text}\n</previous_response>\n`);
         break;
     }
   }
@@ -84,6 +106,6 @@ export function openaiToCli(request: OpenAIChatRequest): CliInput {
   return {
     prompt: messagesToPrompt(request.messages),
     model: extractModel(request.model),
-    sessionId: request.user, // Use OpenAI's user field for session mapping
+    sessionId: request.user,
   };
 }

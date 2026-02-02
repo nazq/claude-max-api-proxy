@@ -1,28 +1,66 @@
 /**
  * API Route Handlers
  *
- * Implements OpenAI-compatible endpoints for Clawdbot integration
+ * Implements OpenAI-compatible endpoints using Claude Agent SDK.
+ * Replaces subprocess-per-request with SDK query() + session resumption.
  */
 
 import type { Request, Response } from "express";
 import { v4 as uuidv4 } from "uuid";
-import { ClaudeSubprocess } from "../subprocess/manager.js";
-import { openaiToCli } from "../adapter/openai-to-cli.js";
-import {
-  cliResultToOpenai,
-  createDoneChunk,
-} from "../adapter/cli-to-openai.js";
-import type { OpenAIChatRequest } from "../types/openai.js";
-import type { ClaudeCliAssistant, ClaudeCliResult, ClaudeCliStreamEvent } from "../types/claude-cli.js";
+import { SDKProvider } from "../sdk/provider.js";
+import { extractModel, extractTextContent } from "../adapter/openai-to-cli.js";
+import { createDoneChunk } from "../adapter/cli-to-openai.js";
+import { sessionManager } from "../session/manager.js";
+import type { OpenAIChatRequest, OpenAIChatMessage } from "../types/openai.js";
+
+/**
+ * Extract the user's latest message from the OpenAI messages array.
+ * For multi-turn, the SDK handles history via session resumption —
+ * we only need to send the newest user message.
+ */
+function extractLatestUserMessage(messages: OpenAIChatMessage[]): string {
+  // Walk backwards to find the last user message
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "user") {
+      return extractTextContent(messages[i].content);
+    }
+  }
+  // Fallback: concatenate all messages (first request in conversation)
+  return messages.map((m) => extractTextContent(m.content)).join("\n");
+}
+
+/**
+ * Build the full prompt for a new session (no prior session ID).
+ * Includes system message + conversation history so the SDK has full context.
+ */
+function buildFullPrompt(messages: OpenAIChatMessage[]): string {
+  const parts: string[] = [];
+  for (const msg of messages) {
+    const text = extractTextContent(msg.content);
+    switch (msg.role) {
+      case "system":
+        parts.push(`<system>\n${text}\n</system>\n`);
+        break;
+      case "user":
+        parts.push(text);
+        break;
+      case "assistant":
+        parts.push(`<previous_response>\n${text}\n</previous_response>\n`);
+        break;
+    }
+  }
+  return parts.join("\n").trim();
+}
 
 /**
  * Handle POST /v1/chat/completions
  *
- * Main endpoint for chat requests, supports both streaming and non-streaming
+ * Main endpoint for chat requests, supports both streaming and non-streaming.
+ * Uses Claude Agent SDK with session resumption for multi-turn conversations.
  */
 export async function handleChatCompletions(
   req: Request,
-  res: Response
+  res: Response,
 ): Promise<void> {
   const requestId = uuidv4().replace(/-/g, "").slice(0, 24);
   const body = req.body as OpenAIChatRequest;
@@ -30,7 +68,11 @@ export async function handleChatCompletions(
 
   try {
     // Validate request
-    if (!body.messages || !Array.isArray(body.messages) || body.messages.length === 0) {
+    if (
+      !body.messages ||
+      !Array.isArray(body.messages) ||
+      body.messages.length === 0
+    ) {
       res.status(400).json({
         error: {
           message: "messages is required and must be a non-empty array",
@@ -41,14 +83,42 @@ export async function handleChatCompletions(
       return;
     }
 
-    // Convert to CLI input format
-    const cliInput = openaiToCli(body);
-    const subprocess = new ClaudeSubprocess();
+    const model = extractModel(body.model);
+
+    // Session management: use OpenAI's `user` field as conversation ID
+    const conversationId = body.user || requestId;
+    const existingSession = sessionManager.get(conversationId);
+    const sdkSessionId = existingSession?.claudeSessionId;
+
+    // If we have an existing session, send only the latest user message.
+    // The SDK's session resumption handles conversation history.
+    // If no session, send the full prompt with all context.
+    const prompt = sdkSessionId
+      ? extractLatestUserMessage(body.messages)
+      : buildFullPrompt(body.messages);
+
+    const provider = new SDKProvider();
 
     if (stream) {
-      await handleStreamingResponse(req, res, subprocess, cliInput, requestId);
+      await handleStreamingResponse(
+        res,
+        provider,
+        prompt,
+        model,
+        sdkSessionId,
+        requestId,
+        conversationId,
+      );
     } else {
-      await handleNonStreamingResponse(res, subprocess, cliInput, requestId);
+      await handleNonStreamingResponse(
+        res,
+        provider,
+        prompt,
+        model,
+        sdkSessionId,
+        requestId,
+        conversationId,
+      );
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -68,17 +138,15 @@ export async function handleChatCompletions(
 
 /**
  * Handle streaming response (SSE)
- *
- * IMPORTANT: The Express req.on("close") event fires when the request body
- * is fully received, NOT when the client disconnects. For SSE connections,
- * we use res.on("close") to detect actual client disconnection.
  */
 async function handleStreamingResponse(
-  req: Request,
   res: Response,
-  subprocess: ClaudeSubprocess,
-  cliInput: ReturnType<typeof openaiToCli>,
-  requestId: string
+  provider: SDKProvider,
+  prompt: string,
+  model: string,
+  sessionId: string | undefined,
+  requestId: string,
+  conversationId: string,
 ): Promise<void> {
   // Set SSE headers
   res.setHeader("Content-Type", "text/event-stream");
@@ -86,59 +154,90 @@ async function handleStreamingResponse(
   res.setHeader("Connection", "keep-alive");
   res.setHeader("X-Request-Id", requestId);
 
-  // CRITICAL: Flush headers immediately to establish SSE connection
-  // Without this, headers are buffered and client times out waiting
+  // Flush headers immediately to establish SSE connection
   res.flushHeaders();
 
   // Send initial comment to confirm connection is alive
   res.write(":ok\n\n");
 
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<void>((resolve) => {
     let isFirst = true;
     let lastModel = "claude-sonnet-4";
     let isComplete = false;
 
-    // Handle actual client disconnect (response stream closed)
+    // Handle client disconnect
     res.on("close", () => {
       if (!isComplete) {
-        // Client disconnected before response completed - kill subprocess
-        subprocess.kill();
+        provider.abort();
       }
       resolve();
     });
 
-    // Handle streaming content deltas
-    subprocess.on("content_delta", (event: ClaudeCliStreamEvent) => {
-      const text = event.event.delta?.text || "";
+    // Handle streaming text deltas
+    provider.on("delta", (text: string) => {
       if (text && !res.writableEnded) {
         const chunk = {
           id: `chatcmpl-${requestId}`,
           object: "chat.completion.chunk",
           created: Math.floor(Date.now() / 1000),
           model: lastModel,
-          choices: [{
-            index: 0,
-            delta: {
-              role: isFirst ? "assistant" : undefined,
-              content: text,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: isFirst ? ("assistant" as const) : undefined,
+                content: text,
+              },
+              finish_reason: null,
             },
-            finish_reason: null,
-          }],
+          ],
         };
         res.write(`data: ${JSON.stringify(chunk)}\n\n`);
         isFirst = false;
       }
     });
 
-    // Handle final assistant message (for model name)
-    subprocess.on("assistant", (message: ClaudeCliAssistant) => {
-      lastModel = message.message.model;
+    // Handle session ID assignment
+    provider.on("session", (newSessionId: string) => {
+      // Store session mapping for future resumption
+      sessionManager.getOrCreate(conversationId, model);
+      const mapping = sessionManager.get(conversationId);
+      if (mapping) {
+        mapping.claudeSessionId = newSessionId;
+        sessionManager.save().catch((err) =>
+          console.error("[Session] Save error:", err),
+        );
+      }
     });
 
-    subprocess.on("result", (_result: ClaudeCliResult) => {
+    // Handle final result
+    provider.on("result", (data) => {
       isComplete = true;
+      lastModel = normalizeModelName(data.model);
+
+      // Update session mapping
+      if (data.sessionId) {
+        const mapping = sessionManager.get(conversationId);
+        if (mapping) {
+          mapping.claudeSessionId = data.sessionId;
+          mapping.lastUsedAt = Date.now();
+          sessionManager.save().catch((err) =>
+            console.error("[Session] Save error:", err),
+          );
+        } else {
+          // First time — create the mapping with the real session ID
+          sessionManager.getOrCreate(conversationId, model);
+          const newMapping = sessionManager.get(conversationId);
+          if (newMapping) {
+            newMapping.claudeSessionId = data.sessionId;
+            sessionManager.save().catch((err) =>
+              console.error("[Session] Save error:", err),
+            );
+          }
+        }
+      }
+
       if (!res.writableEnded) {
-        // Send final done chunk with finish_reason
         const doneChunk = createDoneChunk(requestId, lastModel);
         res.write(`data: ${JSON.stringify(doneChunk)}\n\n`);
         res.write("data: [DONE]\n\n");
@@ -147,41 +246,38 @@ async function handleStreamingResponse(
       resolve();
     });
 
-    subprocess.on("error", (error: Error) => {
+    // Handle errors
+    provider.on("error", (error: Error) => {
       console.error("[Streaming] Error:", error.message);
       if (!res.writableEnded) {
         res.write(
           `data: ${JSON.stringify({
-            error: { message: error.message, type: "server_error", code: null },
-          })}\n\n`
+            error: {
+              message: error.message,
+              type: "server_error",
+              code: null,
+            },
+          })}\n\n`,
         );
-        res.end();
-      }
-      resolve();
-    });
-
-    subprocess.on("close", (code: number | null) => {
-      // Subprocess exited - ensure response is closed
-      if (!res.writableEnded) {
-        if (code !== 0 && !isComplete) {
-          // Abnormal exit without result - send error
-          res.write(`data: ${JSON.stringify({
-            error: { message: `Process exited with code ${code}`, type: "server_error", code: null },
-          })}\n\n`);
-        }
         res.write("data: [DONE]\n\n");
         res.end();
       }
       resolve();
     });
 
-    // Start the subprocess
-    subprocess.start(cliInput.prompt, {
-      model: cliInput.model,
-      sessionId: cliInput.sessionId,
-    }).catch((err) => {
-      console.error("[Streaming] Subprocess start error:", err);
-      reject(err);
+    // Send the prompt
+    provider.send(prompt, { model, sessionId }).catch((err) => {
+      console.error("[Streaming] SDK send error:", err);
+      if (!res.writableEnded) {
+        res.status(500).json({
+          error: {
+            message: err.message,
+            type: "server_error",
+            code: null,
+          },
+        });
+      }
+      resolve();
     });
   });
 }
@@ -191,36 +287,82 @@ async function handleStreamingResponse(
  */
 async function handleNonStreamingResponse(
   res: Response,
-  subprocess: ClaudeSubprocess,
-  cliInput: ReturnType<typeof openaiToCli>,
-  requestId: string
+  provider: SDKProvider,
+  prompt: string,
+  model: string,
+  sessionId: string | undefined,
+  requestId: string,
+  conversationId: string,
 ): Promise<void> {
   return new Promise((resolve) => {
-    let finalResult: ClaudeCliResult | null = null;
-
-    subprocess.on("result", (result: ClaudeCliResult) => {
-      finalResult = result;
+    // Handle session ID
+    provider.on("session", (newSessionId: string) => {
+      sessionManager.getOrCreate(conversationId, model);
+      const mapping = sessionManager.get(conversationId);
+      if (mapping) {
+        mapping.claudeSessionId = newSessionId;
+        sessionManager.save().catch((err) =>
+          console.error("[Session] Save error:", err),
+        );
+      }
     });
 
-    subprocess.on("error", (error: Error) => {
-      console.error("[NonStreaming] Error:", error.message);
-      res.status(500).json({
-        error: {
-          message: error.message,
-          type: "server_error",
-          code: null,
+    // Handle final result
+    provider.on("result", (data) => {
+      const modelName = normalizeModelName(data.model);
+
+      // Update session
+      if (data.sessionId) {
+        const mapping = sessionManager.get(conversationId);
+        if (mapping) {
+          mapping.claudeSessionId = data.sessionId;
+          mapping.lastUsedAt = Date.now();
+          sessionManager.save().catch((err) =>
+            console.error("[Session] Save error:", err),
+          );
+        } else {
+          sessionManager.getOrCreate(conversationId, model);
+          const newMapping = sessionManager.get(conversationId);
+          if (newMapping) {
+            newMapping.claudeSessionId = data.sessionId;
+            sessionManager.save().catch((err) =>
+              console.error("[Session] Save error:", err),
+            );
+          }
+        }
+      }
+
+      res.json({
+        id: `chatcmpl-${requestId}`,
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model: modelName,
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant" as const,
+              content: data.text,
+            },
+            finish_reason: "stop" as const,
+          },
+        ],
+        usage: {
+          prompt_tokens: data.usage.input_tokens,
+          completion_tokens: data.usage.output_tokens,
+          total_tokens: data.usage.input_tokens + data.usage.output_tokens,
         },
       });
       resolve();
     });
 
-    subprocess.on("close", (code: number | null) => {
-      if (finalResult) {
-        res.json(cliResultToOpenai(finalResult, requestId));
-      } else if (!res.headersSent) {
+    // Handle errors
+    provider.on("error", (error: Error) => {
+      console.error("[NonStreaming] Error:", error.message);
+      if (!res.headersSent) {
         res.status(500).json({
           error: {
-            message: `Claude CLI exited with code ${code} without response`,
+            message: error.message,
             type: "server_error",
             code: null,
           },
@@ -229,13 +371,9 @@ async function handleNonStreamingResponse(
       resolve();
     });
 
-    // Start the subprocess
-    subprocess
-      .start(cliInput.prompt, {
-        model: cliInput.model,
-        sessionId: cliInput.sessionId,
-      })
-      .catch((error) => {
+    // Send the prompt
+    provider.send(prompt, { model, sessionId }).catch((error) => {
+      if (!res.headersSent) {
         res.status(500).json({
           error: {
             message: error.message,
@@ -243,15 +381,24 @@ async function handleNonStreamingResponse(
             code: null,
           },
         });
-        resolve();
-      });
+      }
+      resolve();
+    });
   });
 }
 
 /**
+ * Normalize Claude model names to a consistent format
+ */
+function normalizeModelName(model: string): string {
+  if (model.includes("opus")) return "claude-opus-4";
+  if (model.includes("sonnet")) return "claude-sonnet-4";
+  if (model.includes("haiku")) return "claude-haiku-4";
+  return model;
+}
+
+/**
  * Handle GET /v1/models
- *
- * Returns available models
  */
 export function handleModels(_req: Request, res: Response): void {
   res.json({
@@ -281,13 +428,11 @@ export function handleModels(_req: Request, res: Response): void {
 
 /**
  * Handle GET /health
- *
- * Health check endpoint
  */
 export function handleHealth(_req: Request, res: Response): void {
   res.json({
     status: "ok",
-    provider: "claude-code-cli",
+    provider: "claude-agent-sdk",
     timestamp: new Date().toISOString(),
   });
 }

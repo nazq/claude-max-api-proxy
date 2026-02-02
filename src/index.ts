@@ -1,18 +1,19 @@
 /**
- * Claude Code CLI Provider Plugin for Clawdbot
+ * Claude Max API Proxy
  *
- * Enables using Claude Max subscription through Claude Code CLI,
- * bypassing OAuth token scope restrictions.
+ * Uses Claude Agent SDK for efficient, persistent-session inference
+ * through a Claude Max subscription. Exposes an OpenAI-compatible API.
  */
 
 import { startServer, stopServer, getServer } from "./server/index.js";
 import { verifyClaude, verifyAuth } from "./subprocess/manager.js";
+import { SDKProvider } from "./sdk/provider.js";
 
 // Provider constants
 const PROVIDER_ID = "claude-code-cli";
 const PROVIDER_LABEL = "Claude Code CLI";
 const DEFAULT_PORT = 3456;
-const DEFAULT_MODEL = "claude-code-cli/claude-sonnet-4";
+const DEFAULT_MODEL = "claude-code-cli/claude-opus-4";
 
 // Available models
 const AVAILABLE_MODELS = [
@@ -70,7 +71,7 @@ const claudeCodeCliPlugin = {
   id: "claude-code-cli-provider",
   name: "Claude Code CLI Provider",
   description:
-    "Use Claude Max subscription via Claude Code CLI (bypasses OAuth restrictions)",
+    "Use Claude Max subscription via Claude Agent SDK (persistent sessions)",
   configSchema: emptyPluginConfigSchema(),
 
   register(api: any) {
@@ -101,25 +102,13 @@ const claudeCodeCliPlugin = {
                 spin.stop("Claude CLI not found");
                 await ctx.prompter.note(
                   "Install Claude Code: npm install -g @anthropic-ai/claude-code",
-                  "Installation"
+                  "Installation",
                 );
                 throw new Error(cliCheck.error);
               }
-              spin.message("Claude CLI found, checking auth...");
+              spin.message("Claude CLI found, starting SDK server...");
 
-              // 2. Verify authentication
-              const authCheck = await verifyAuth();
-              if (!authCheck.ok) {
-                spin.stop("Not authenticated");
-                await ctx.prompter.note(
-                  "Run 'claude auth login' to authenticate with your Claude Max account",
-                  "Authentication"
-                );
-                throw new Error(authCheck.error);
-              }
-              spin.message("Authenticated, starting server...");
-
-              // 3. Ask for port
+              // 2. Ask for port
               const portInput = await ctx.prompter.text({
                 message: "Local server port",
                 initialValue: String(DEFAULT_PORT),
@@ -133,9 +122,9 @@ const claudeCodeCliPlugin = {
               });
               serverPort = parseInt(portInput, 10);
 
-              // 4. Start the local server
+              // 3. Start the local server
               await startServer({ port: serverPort });
-              spin.stop("Claude CLI provider ready");
+              spin.stop("Claude SDK provider ready");
 
               const baseUrl = `http://127.0.0.1:${serverPort}/v1`;
 
@@ -146,7 +135,7 @@ const claudeCodeCliPlugin = {
                     credential: {
                       type: "token",
                       provider: PROVIDER_ID,
-                      token: "local", // Dummy token - CLI handles auth
+                      token: "local",
                     },
                   },
                 ],
@@ -168,17 +157,16 @@ const claudeCodeCliPlugin = {
                         AVAILABLE_MODELS.map((m) => [
                           `${PROVIDER_ID}/${m.id}`,
                           {},
-                        ])
+                        ]),
                       ),
                     },
                   },
                 },
                 defaultModel: DEFAULT_MODEL,
                 notes: [
-                  "This uses your Claude Max subscription via Claude Code CLI.",
-                  "Your OAuth token is used by the CLI, not exposed directly.",
+                  "This uses your Claude Max subscription via Claude Agent SDK.",
+                  "Sessions are persistent — multi-turn conversations are efficient.",
                   `Local server running at http://127.0.0.1:${serverPort}`,
-                  "Keep the server running to use this provider.",
                 ],
               };
             } catch (err) {
@@ -194,7 +182,7 @@ const claudeCodeCliPlugin = {
     api.on("plugin:unload", async () => {
       const server = getServer();
       if (server) {
-        console.log("[ClaudeCodeCLI] Stopping server on plugin unload");
+        console.log("[ClaudeSDK] Stopping server on plugin unload");
         await stopServer();
       }
     });
@@ -203,7 +191,7 @@ const claudeCodeCliPlugin = {
     api.registerCli?.((cli: any) => {
       cli
         .command("claude-cli:start [port]")
-        .description("Start the Claude CLI proxy server")
+        .description("Start the Claude SDK proxy server")
         .action(async (port: string) => {
           const p = parseInt(port || String(DEFAULT_PORT), 10);
           await startServer({ port: p });
@@ -212,7 +200,7 @@ const claudeCodeCliPlugin = {
 
       cli
         .command("claude-cli:stop")
-        .description("Stop the Claude CLI proxy server")
+        .description("Stop the Claude SDK proxy server")
         .action(async () => {
           await stopServer();
           console.log("Server stopped");
@@ -220,7 +208,7 @@ const claudeCodeCliPlugin = {
 
       cli
         .command("claude-cli:status")
-        .description("Check Claude CLI proxy server status")
+        .description("Check Claude SDK proxy server status")
         .action(() => {
           const server = getServer();
           if (server) {
@@ -231,13 +219,14 @@ const claudeCodeCliPlugin = {
         });
     });
 
-    console.log("[ClaudeCodeCLI] Plugin registered");
+    console.log("[ClaudeSDK] Plugin registered (Agent SDK provider)");
   },
 };
 
 export default claudeCodeCliPlugin;
 
-// Also export server utilities for standalone use
+// Export server utilities for standalone use
 export { startServer, stopServer, getServer } from "./server/index.js";
+export { SDKProvider } from "./sdk/provider.js";
 export { ClaudeSubprocess, verifyClaude, verifyAuth } from "./subprocess/manager.js";
 export { sessionManager } from "./session/manager.js";
